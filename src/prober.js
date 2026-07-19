@@ -130,6 +130,57 @@ export class Prober {
     }
   }
 
+  /**
+   * Forced whole-fleet quota re-measure with explicit token renewal. Renews each
+   * OAuth account's token (bounded single-flight) then reads its zero-spend usage,
+   * so a stale persisted quota is replaced by live provider truth across the pool.
+   * Runs inside the live server (via the remeasure control hook) so it never opens
+   * a second process that could race the server's refresh-token writes. Returns an
+   * HONEST M/N count with per-account status keyed by INDEX only — never a name,
+   * email, token, or any credential. Sequential + account-bounded (no unbounded
+   * fan-out); self-healing of a missing measurement rides on the same probe.
+   */
+  async forceRemeasureAll() {
+    const accounts = this.am.accounts.filter(account => account.type === 'oauth' && account.credential);
+    const results = [];
+    for (const account of accounts) {
+      // Explicit renewal before measuring; coalesces with any in-flight refresh.
+      const refresh = await this.am.ensureTokenFresh(account.index, true);
+      if (refresh && refresh.ok === false && refresh.classification === 'authentication') {
+        this.am.markAuthenticationFailed(account.index);
+        results.push({ index: account.index, status: 'authentication' });
+        continue;
+      }
+      const probe = await this.probeAccount(account);
+      results.push({
+        index: account.index,
+        status: probe?.ok ? 'measured' : (probe?.classification || 'error'),
+      });
+    }
+    const measured = results.filter(r => r.status === 'measured').length;
+    return { measured, total: results.length, accounts: results };
+  }
+
+  /**
+   * Bounded self-heal of a single account whose GOVERNING weekly or Fable-weekly
+   * measurement is missing (unknown reset). One zero-spend probe backfills it, so
+   * routing decisions that depend on the Fable/weekly bucket self-correct even
+   * when the periodic probe is disabled. Guarded by a per-account cooldown so it
+   * can never loop; returns null when nothing needed healing or the cooldown is
+   * still active. Compatible with official zero-spend probing (reuses probeAccount).
+   */
+  async healAccount(account, { now = Date.now(), cooldownMs = 60_000 } = {}) {
+    if (!account || account.type !== 'oauth' || !account.credential) return null;
+    if (account.disabled || account.status === 'error') return null;
+    const q = account.quota || {};
+    const missing = q.unified7dReset == null || q.unified7dFableReset == null;
+    if (!missing) return null;
+    const last = this._healAt?.get(account.name) || 0;
+    if (now - last < cooldownMs) return null;
+    (this._healAt ||= new Map()).set(account.name, now);
+    return this.probeAccount(account);
+  }
+
   getStatus() {
     return {
       enabled: this.intervalMs > 0,

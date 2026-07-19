@@ -5,7 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureCerts, createConnectHandler } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
-import { parseRequestModel, parseAdvisorModel } from './account-manager.js';
+import { parseRequestModel, parseAdvisorModel, isFableModel } from './account-manager.js';
 import { TopLevelFieldFinder } from './model.js';
 import { BodyWriter } from './request-log.js';
 import { upstreamFetch } from './upstream-fetch.js';
@@ -121,6 +121,28 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null)
             : (result && typeof result === 'object' ? result : { added: 0 });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, ...payload, added: payload.added || 0 }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+        return;
+      }
+
+      // Forced whole-fleet quota re-measure — renews tokens then reads each
+      // account's zero-spend usage inside THIS running process, so it never opens
+      // a second process that could race the server's refresh-token writes. Local
+      // control only (the auth gate above applies); the response is an honest M/N
+      // with per-account status keyed by index — never a name or credential.
+      if (req.method === 'POST' && req.url === '/teamclaude/remeasure') {
+        if (!hooks.remeasure) {
+          res.writeHead(501, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'remeasure not supported' }));
+          return;
+        }
+        try {
+          const result = await hooks.remeasure();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, ...(result || { measured: 0, total: 0, accounts: [] }) }));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: err.message }));
@@ -466,6 +488,15 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Track which account handles this request
   ctx.account = account.name;
   hooks.onRequestRouted?.(reqId, { account: account.name });
+
+  // Bounded self-heal: a Fable request routed to an account whose Fable weekly
+  // measurement is unknown fires ONE zero-spend backfill probe in the background
+  // (cooldown-guarded in healAccount, so it can never loop and never blocks this
+  // request), so Fable routing self-corrects even with the periodic probe off.
+  if (hooks.heal && ctx.model && isFableModel(ctx.model)
+      && account.quota?.unified7dFableReset == null) {
+    Promise.resolve(hooks.heal(account.index)).catch(() => {});
+  }
 
   // Refresh OAuth token if needed
   await accountManager.ensureTokenFresh(account.index);

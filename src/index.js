@@ -75,6 +75,10 @@ switch (command) {
     await probeCommand();
     process.exit(0);
     break;
+  case 'remeasure':
+    await remeasureCommand();
+    process.exit(0);
+    break;
   case 'warmup':
     await warmupCommand();
     process.exit(0);
@@ -341,6 +345,12 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
+  // Forced whole-fleet re-measure (POST /teamclaude/remeasure): runs inside this
+  // process so it never opens a second refresh-token writer. Returns honest M/N.
+  hooks.remeasure = () => prober?.forceRemeasureAll();
+  // Bounded background self-heal of a missing Fable/weekly measurement, fired
+  // fire-and-forget from the forward path (cooldown-guarded inside the prober).
+  hooks.heal = (index) => prober?.healAccount(accountManager.accounts[index]);
   hooks.getStatusExtra = () => ({
     server: {
       startedAt: new Date(serverStartedAt).toISOString(),
@@ -914,6 +924,43 @@ async function probeCommand() {
   await notifyRunningServer(config);
 }
 
+// ── remeasure ───────────────────────────────────────────────
+
+// Force a whole-fleet quota re-measure with explicit token renewal. Routed
+// THROUGH the running server so it never spawns a second process that could race
+// the server's OAuth refresh-token writes (config compatibility gate). Prints an
+// honest M/N with per-account status BY INDEX only — never a name or credential.
+async function remeasureCommand() {
+  const config = await loadConfig();
+  if (!config) { console.error('No config found. Run `teamclaude import` or `teamclaude login` first.'); process.exit(1); }
+  const port = config?.proxy?.port;
+  if (!port) { console.error('No proxy port configured.'); process.exit(1); }
+  let res;
+  try {
+    res = await fetch(`http://localhost:${port}/teamclaude/remeasure`, {
+      method: 'POST',
+      headers: { 'x-api-key': config.proxy?.apiKey || '' },
+    });
+  } catch {
+    console.error('No running TeamClaude server on this port. A forced re-measure runs INSIDE');
+    console.error('the live proxy so it cannot race the server\'s refresh-token writes.');
+    console.error('Start the server first: teamclaude server');
+    process.exit(1);
+  }
+  if (!res.ok) {
+    console.error(`Re-measure failed (HTTP ${res.status}).`);
+    process.exit(1);
+  }
+  const data = await res.json().catch(() => ({}));
+  const measured = Number(data.measured) || 0;
+  const total = Number(data.total) || 0;
+  console.log(`Re-measured fleet: ${measured} of ${total} OAuth account(s) healthy.`);
+  for (const a of (Array.isArray(data.accounts) ? data.accounts : [])) {
+    console.log(`  [${a.index}] ${a.status}`);
+  }
+  if (measured < total) process.exitCode = 2;
+}
+
 // ── warmup ──────────────────────────────────────────────────
 
 async function warmupCommand() {
@@ -1219,6 +1266,8 @@ Commands:
                       (add <name> --match "<glob>" [--accounts "<name>"] [--bucket <b>])
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
+  remeasure           Force a whole-fleet quota re-measure with token renewal in
+                      the running server; prints M of N healthy (no credentials)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending
                       a minimal claude request to each (off by default; spends
                       a little quota, unlike probe)
