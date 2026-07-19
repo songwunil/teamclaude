@@ -779,10 +779,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // cancellable pool backoff before re-walking. serverErrorRetries caps the
     // total attempts and 0 disables the whole path (surface the status verbatim).
     if (TRANSIENT_UPSTREAM_STATUSES.has(upstreamRes.status)) {
-      await upstreamRes.body?.cancel();
       const budget = accountManager.serverErrorRetries;
       const attempts = ctx.serverErrorAttempts || 0;
       if (budget > 0 && attempts < budget && !res.destroyed) {
+        // We are failing over: drop this account's body so the socket is freed.
+        // (When we instead surface the status below, the body is left intact so
+        // the real upstream error payload streams through to the client.)
+        await upstreamRes.body?.cancel();
         ctx.serverErrorAttempts = attempts + 1;
         ctx.tried5xx ||= new Set();
         ctx.tried.add(account.index);
