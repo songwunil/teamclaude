@@ -412,3 +412,91 @@ test('int-11: a request body over the pre-buffer bound is rejected with 413, not
     assert.match(r.body, /request_too_large/);
   } finally { await close(proxy); }
 });
+
+// ── Sol-review regression coverage (fixes for C1, H1, H2) ────────────────────
+
+test('int-12 (H2): a status-only general quota rejection (no utilization) classifies as quota, not temporary', async () => {
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'retry-after': '120',
+      'anthropic-ratelimit-unified-5h-status': 'rejected', // rejected but NO utilization header
+    });
+    res.end('{"type":"error"}');
+  });
+  const uport = await listen(upstream);
+  const am = manager([{ name: 'only', type: 'apikey', apiKey: 'a' }]);
+  const proxy = createProxyServer(am, { upstream: `http://127.0.0.1:${uport}`, proxy: {} });
+  const pport = await listen(proxy);
+  try {
+    const r = await post(pport);
+    assert.equal(r.status, 429);
+    assert.match(r.body, /all_quota_exhausted/, 'status-only rejection is durable quota evidence');
+    assert.equal(am.accounts[0].quota.unified5h, 1, 'the 5h bucket is marked exhausted from the rejection');
+  } finally { await close(proxy); await close(upstream); }
+});
+
+test('int-13 (H2): a status-only Fable quota rejection marks the Fable bucket exhausted', () => {
+  const am = manager([{ name: 'a', type: 'apikey', apiKey: 'a' }]);
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-7d_oi-status': 'rejected' }); // no utilization
+  assert.equal(am.accounts[0].quota.unified7dFable, 1, 'Fable weekly is durably exhausted');
+  assert.equal(am._modelWeeklyExhausted(am.accounts[0], 'claude-fable-5'), true);
+  // a general (non-Fable) model is unaffected by a Fable-only rejection
+  assert.equal(am._isNearQuota(am.accounts[0], 'claude-opus-4-8'), false);
+});
+
+test('int-14 (C1): probing a DETACHED account never writes its usage onto the account now at its old index', async () => {
+  const am = manager([
+    { name: 'a', type: 'oauth', accessToken: 'secret-a', refreshToken: 'secret-ra', expiresAt: Date.now() + 3_600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'secret-b', refreshToken: 'secret-rb', expiresAt: Date.now() + 3_600_000 },
+  ]);
+  const a = am.accounts[0];
+  const prober = new Prober(am, { probeFn: async () => {
+    // While the probe is in flight, account A is removed and B shifts into A's
+    // old index 0. A stale-index applyUsageData would corrupt B.
+    am.removeAccount(0);
+    return { fiveHour: { utilization: 0.42, resetAt: Date.now() + 60_000 }, sevenDay: { utilization: 0.5, resetAt: Date.now() + 60_000 } };
+  } });
+  const result = await prober.probeAccount(a);
+  assert.equal(result.classification, 'detached', 'a removed account resolves to detached, not a false measurement');
+  assert.equal(am.accounts[0].name, 'b', 'B occupies the old index 0');
+  assert.equal(am.accounts[0].quota.unified5h, null, "B's quota was NOT contaminated by A's probe");
+});
+
+test('int-15 (H1): admitAccount/releaseAccount by object survive a concurrent removal + re-index without leaking a slot', async () => {
+  const am = manager([
+    { name: 'a', type: 'apikey', apiKey: 'a' },
+    { name: 'b', type: 'apikey', apiKey: 'b' },
+  ]);
+  const b = am.accounts[1];
+  assert.equal(await am.admitAccount(b), true);   // a request reserved B's slot
+  assert.equal(b.inFlight, 1);
+  am.removeAccount(0);                              // 'a' removed → 'b' re-indexes 1 -> 0
+  assert.equal(b.index, 0);
+  am.releaseAccount(b);                             // release the SAME object, not the stale index
+  assert.equal(b.inFlight, 0, 'the reserved slot on B was released, not leaked onto a re-indexed neighbour');
+});
+
+test('int-16 (H1/int-03 gap): a live 401 isolates its account and fails over to a healthy peer', async () => {
+  const calls = [];
+  const upstream = http.createServer((req, res) => {
+    const key = req.headers['x-api-key'];
+    calls.push(key);
+    if (key === 'bad') { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"type":"error","error":{"type":"authentication_error"}}'); return; }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true,"sentinel":"HEALTHY_OK"}');
+  });
+  const uport = await listen(upstream);
+  const am = manager([
+    { name: 'bad', type: 'apikey', apiKey: 'bad', priority: -10 },
+    { name: 'good', type: 'apikey', apiKey: 'good', priority: 0 },
+  ]);
+  const proxy = createProxyServer(am, { upstream: `http://127.0.0.1:${uport}`, proxy: {} });
+  const pport = await listen(proxy);
+  try {
+    const r = await post(pport);
+    assert.equal(r.status, 200);
+    assert.deepEqual(calls, ['bad', 'good'], 'the 401 account is tried then a healthy peer serves the request');
+    assert.match(r.body, /HEALTHY_OK/);
+    assert.equal(am.accounts[0].status, 'error', 'the 401 account is quarantined');
+  } finally { await close(proxy); await close(upstream); }
+});

@@ -94,7 +94,7 @@ function modelMatches(declared, model) {
 }
 
 export class AccountManager {
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp, maxConcurrent, admitQueueMax, serverErrorRetries, poolBackoffBaseMs, poolBackoffMaxMs, maxRequestBodyBytes } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp, maxConcurrent, admitQueueMax, serverErrorRetries, poolBackoffBaseMs, poolBackoffMaxMs, maxRequestBodyBytes, maxRelayBodyBytes } = {}) {
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
     // OAuth token refresh.
     this._refreshFn = refreshFn;
@@ -138,8 +138,19 @@ export class AccountManager {
     // Infinity/absent = unbounded wait (never spills). env override:
     // TEAMCLAUDE_ADMIT_QUEUE_MAX.
     const queueEnv = Number(process.env.TEAMCLAUDE_ADMIT_QUEUE_MAX);
-    const queueMax = admitQueueMax ?? (Number.isFinite(queueEnv) ? queueEnv : Infinity);
-    this.admitQueueMax = Number.isFinite(queueMax) && queueMax >= 0 ? queueMax : Infinity;
+    const queueMax = admitQueueMax ?? (Number.isFinite(queueEnv) ? queueEnv : NaN);
+    if (Number.isFinite(queueMax) && queueMax >= 0) {
+      this.admitQueueMax = queueMax;
+    } else if (this.maxConcurrent !== Infinity) {
+      // A hard cap with NO explicit queue policy must still be BOUNDED — never
+      // silently Infinity (that reintroduces the unbounded backlog the cap is
+      // meant to prevent). Derive a conservative finite ceiling from the cap.
+      this.admitQueueMax = Math.max(8 * this.maxConcurrent, 32);
+    } else {
+      // No hard cap → the ramp always lifts, so admit never spills; unbounded
+      // wait here is the official behaviour (bounded only by client disconnect).
+      this.admitQueueMax = Infinity;
+    }
     // Bounded 529/5xx failover + whole-pool backoff knobs, read by the server's
     // forwardRequest (the shared per-instance carrier already threaded there).
     // serverErrorRetries bounds how many transient-upstream (502/503/504/529)
@@ -148,16 +159,21 @@ export class AccountManager {
     // = one full pool walk. env TEAMCLAUDE_SERVER_ERROR_RETRIES.
     const serrEnv = Number(process.env.TEAMCLAUDE_SERVER_ERROR_RETRIES);
     const serr = serverErrorRetries ?? (Number.isFinite(serrEnv) ? serrEnv : this.accounts.length);
-    this.serverErrorRetries = Number.isFinite(serr) && serr >= 0 ? serr : this.accounts.length;
+    // Integer retry budget (a fractional attempt count is meaningless); non-finite
+    // or negative falls back to one pool walk.
+    this.serverErrorRetries = Number.isFinite(serr) && serr >= 0 ? Math.floor(serr) : this.accounts.length;
     // Whole-pool backoff bounds (ms): applied only when EVERY eligible account has
     // returned a transient upstream error this request, before re-walking the
     // pool. Exponential from baseMs, clamped to maxMs — never unbounded.
     const baseEnv = Number(process.env.TEAMCLAUDE_POOL_BACKOFF_BASE_MS);
     const maxEnv = Number(process.env.TEAMCLAUDE_POOL_BACKOFF_MAX_MS);
-    this.poolBackoff = {
-      baseMs: poolBackoffBaseMs ?? (Number.isFinite(baseEnv) && baseEnv >= 0 ? baseEnv : 250),
-      maxMs: poolBackoffMaxMs ?? (Number.isFinite(maxEnv) && maxEnv >= 0 ? maxEnv : 2_000),
-    };
+    const baseMs = poolBackoffBaseMs ?? (Number.isFinite(baseEnv) && baseEnv >= 0 ? baseEnv : 250);
+    const maxMs = poolBackoffMaxMs ?? (Number.isFinite(maxEnv) && maxEnv >= 0 ? maxEnv : 2_000);
+    // Keep the bounds non-negative and ordered (base <= max) so a mis-set config
+    // can never invert the backoff window.
+    const safeBase = Number.isFinite(baseMs) && baseMs >= 0 ? baseMs : 250;
+    const safeMax = Number.isFinite(maxMs) && maxMs >= 0 ? maxMs : 2_000;
+    this.poolBackoff = { baseMs: safeBase, maxMs: Math.max(safeBase, safeMax) };
     // Pre-buffer admission bound: the request body is buffered whole (to resend on
     // failover), so an unbounded upload would otherwise grow memory without limit.
     // Cap it generously — Claude's ~1M-token max context is a few MB, so 32 MiB
@@ -166,6 +182,15 @@ export class AccountManager {
     const bodyEnv = Number(process.env.TEAMCLAUDE_MAX_REQUEST_BODY_BYTES);
     const bodyMax = maxRequestBodyBytes ?? (Number.isFinite(bodyEnv) ? bodyEnv : 32 * 1024 * 1024);
     this.maxRequestBodyBytes = Number.isFinite(bodyMax) && bodyMax > 0 ? bodyMax : Infinity;
+    // Separate, larger bound for the credential-bound RELAY paths (Remote Control
+    // /v1/code/*, /api/oauth/files/*, /api/oauth/file_upload), which also buffer
+    // the whole body. The official Files API max is far above the Messages max,
+    // so these get their own generous ceiling rather than the Messages bound —
+    // but still finite, so a runaway upload cannot exhaust memory. Default 512 MiB.
+    // env TEAMCLAUDE_MAX_RELAY_BODY_BYTES; 0 = OFF (unbounded).
+    const relayEnv = Number(process.env.TEAMCLAUDE_MAX_RELAY_BODY_BYTES);
+    const relayMax = maxRelayBodyBytes ?? (Number.isFinite(relayEnv) ? relayEnv : 512 * 1024 * 1024);
+    this.maxRelayBodyBytes = Number.isFinite(relayMax) && relayMax > 0 ? relayMax : Infinity;
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
     // request is ever sent). Instead, allow one real upstream probe at most this
@@ -198,14 +223,30 @@ export class AccountManager {
     return this.ramp.startConc + Math.floor(elapsed / this.ramp.stepMs) * this.ramp.stepConc;
   }
 
+  /** Current index of an account BY OBJECT IDENTITY, or -1 if it has been
+   * detached (removed/re-indexed). The single source of truth for "is this
+   * captured account object still the one the array holds": index-based methods
+   * are only safe when this returns a live index, so a request/probe/refresh that
+   * captured an object before an await must re-resolve through this before any
+   * index-keyed mutation (prevents cross-account credential/quota corruption). */
+  indexOf(account) {
+    return account ? this.accounts.indexOf(account) : -1;
+  }
+
+  /** Object-form of overCapacity — the server holds the selected account OBJECT
+   * across awaits, so it must consult capacity by identity, never by a stale
+   * index that a concurrent removal could have reassigned to another account. */
+  overCapacityAccount(account) {
+    if (!account) return false;
+    return this.maxConcurrent !== Infinity && account.inFlight >= this.maxConcurrent;
+  }
+
   /** Whether `account` is at or above the configured HARD concurrency cap right
    * now. Synchronous — the server consults it BEFORE admit to spill this request
    * to an eligible alternative (cap-spill affinity yield) instead of queueing.
    * Always false when no hard cap is configured, so official behaviour holds. */
   overCapacity(index) {
-    const account = this.accounts[index];
-    if (!account) return false;
-    return this.maxConcurrent !== Infinity && account.inFlight >= this.maxConcurrent;
+    return this.overCapacityAccount(this.accounts[index]);
   }
 
   /**
@@ -220,7 +261,15 @@ export class AccountManager {
    * `true` with exactly one `release`/`releaseAccount`.
    */
   async admit(index, isAborted) {
-    const account = this.accounts[index];
+    return this.admitAccount(this.accounts[index], isAborted);
+  }
+
+  /** Object-form of admit: reserves a slot on the account OBJECT, so a request
+   * that captured its account before an await reserves and releases the SAME
+   * object's slot even if a concurrent removal re-indexed the pool (else admit by
+   * a stale index would increment one account and release another — a permanent
+   * slot leak). Same semantics/return contract as admit(index). */
+  async admitAccount(account, isAborted) {
     if (!account) return true;
     let queued = false;
     try {
@@ -1044,6 +1093,28 @@ export class AccountManager {
     const r7dOi = headers['anthropic-ratelimit-unified-7d_oi-reset'];
     if (r7dOi) account.quota.unified7dFableReset = parseInt(r7dOi, 10) * 1000;
 
+    // A bucket `-status: rejected` is authoritative quota evidence even when the
+    // matching utilization header is absent (the provider does not always send
+    // both). Without this, a status-only quota rejection would carry no durable
+    // utilization, so selection would misread it as a transient throttle and the
+    // terminal classifier would report temporary_rate_limited / mixed_pool
+    // instead of quota. Treat a rejected bucket as fully exhausted (utilization 1)
+    // unless a real number already says otherwise, and seed its reset from the
+    // provided reset (or a short floor) so it can auto-expire.
+    const RESET_FLOOR_MS = 60_000;
+    if (headers['anthropic-ratelimit-unified-5h-status'] === 'rejected' && isNaN(u5h)) {
+      account.quota.unified5h = Math.max(account.quota.unified5h || 0, 1);
+      if (account.quota.unified5hReset == null) account.quota.unified5hReset = Date.now() + RESET_FLOOR_MS;
+    }
+    if (headers['anthropic-ratelimit-unified-7d-status'] === 'rejected' && isNaN(u7d)) {
+      account.quota.unified7d = Math.max(account.quota.unified7d || 0, 1);
+      if (account.quota.unified7dReset == null) account.quota.unified7dReset = Date.now() + RESET_FLOOR_MS;
+    }
+    if (headers['anthropic-ratelimit-unified-7d_oi-status'] === 'rejected' && isNaN(u7dOi)) {
+      account.quota.unified7dFable = Math.max(account.quota.unified7dFable || 0, 1);
+      if (account.quota.unified7dFableReset == null) account.quota.unified7dFableReset = Date.now() + RESET_FLOOR_MS;
+    }
+
     // We switched to this account to discover its weekly quota; now that we
     // know it, flag for re-evaluation so selection can pick the best account.
     if (account.probing && account.quota.unified7dReset != null) {
@@ -1229,7 +1300,12 @@ export class AccountManager {
         account.expiresAt = newTokens.expiresAt;
         if (account.status === 'error') account.status = 'active';
         console.log(`[TeamClaude] Token refreshed for account "${account.name}"`);
-        this._onTokenRefresh?.(accountIndex, newTokens);
+        // Pass the account OBJECT (not just the numeric index) so the persistence
+        // callback resolves the config/disk entry by identity — a concurrent
+        // account removal can reassign this index to a different account, and an
+        // index-keyed persist would then write this account's rotated tokens onto
+        // that other account (cross-account credential corruption).
+        this._onTokenRefresh?.(accountIndex, newTokens, account);
         return { ok: true, classification: 'refreshed' };
       } catch (err) {
         console.error(`[TeamClaude] Token refresh failed for "${account.name}": ${err.message}`);

@@ -24,6 +24,43 @@ const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504, 529]);
 // Sleep for `ms`, resolving early with true if `isAborted()` reports the client
 // went away (immediate client-disconnect cancellation for the pool backoff wait).
 // Resolves false when the full delay elapses without an abort.
+// Read a request body into a Buffer with a hard byte ceiling (pre-buffer
+// admission bound). Every path that buffers a whole body — the main listener and
+// both credential-bound relays — funnels through here so none can grow memory
+// without limit. Returns { tooLarge: true } (stopping the buffering, but NOT
+// destroying the socket — the caller must 413-then-drain) the instant the
+// accumulated size exceeds `limit`; onChunk lets the caller peek at each frame
+// (e.g. the incremental model finder). A non-finite limit means OFF.
+async function readBodyBounded(req, limit, onChunk) {
+  const chunks = [];
+  let bytes = 0;
+  const cap = Number.isFinite(limit) && limit > 0 ? limit : Infinity;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    // Stop BUFFERING at the cap (memory stays bounded), but do NOT destroy the
+    // socket here — the caller must first deliver a 413, then drain. Destroying
+    // before the response resets the connection and the client sees ECONNRESET
+    // instead of the 413.
+    if (bytes > cap) return { tooLarge: true, body: null, bytes };
+    chunks.push(chunk);
+    if (onChunk) onChunk(chunk);
+  }
+  return { tooLarge: false, body: Buffer.concat(chunks), bytes };
+}
+
+function tooLargeResponse(req, res) {
+  if (!res.headersSent && !res.destroyed) {
+    // Send 413 FIRST (Connection: close so the socket tears down after it), then
+    // drain the remaining inbound bytes with resume() — which DISCARDS them
+    // rather than buffering, so memory stays bounded — letting the response flush
+    // cleanly instead of resetting the connection.
+    res.writeHead(413, { 'Content-Type': 'application/json', 'Connection': 'close' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: 'request_too_large', message: 'Request body exceeds the configured maximum size.' } }));
+  }
+  req?.on?.('error', () => {});
+  try { req?.resume?.(); } catch { /* already closed */ }
+}
+
 function delayOrAbort(ms, isAborted) {
   return new Promise(resolve => {
     if (ms <= 0) { resolve(false); return; }
@@ -208,7 +245,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
     try {
       // Client token refresh: pass through untouched (the proxy manages its own
       // tokens via ensureTokenFresh; rewriting client refreshes would conflict).
-      if (req.method === 'POST' && req.url === '/v1/oauth/token') { await relayRaw(req, res, upstream, sx); return; }
+      if (req.method === 'POST' && req.url === '/v1/oauth/token') { await relayRaw(req, res, upstream, sx, accountManager.maxRelayBodyBytes); return; }
       // Remote Control (/v1/code/*) is bound to the session's paired claude.ai
       // identity — forward with the client's OWN credential (streamed), never a
       // rotated account token, which would 403 the worker event stream.
@@ -216,7 +253,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // likewise account-bound: files uploaded from claude.ai belong to the
       // paired identity, so fetching them with a rotated token 403s and Claude
       // Code silently drops the image from the message.
-      if (CLIENT_CREDENTIAL_PATHS.some((p) => (req.url || '').startsWith(p))) { await relayStream(req, res, upstream, sx); return; }
+      if (CLIENT_CREDENTIAL_PATHS.some((p) => (req.url || '').startsWith(p))) { await relayStream(req, res, upstream, sx, accountManager.maxRelayBodyBytes); return; }
 
       // Account pin: a request to `/tc-acct/<name-or-index>/...` (e.g. via
       // ANTHROPIC_BASE_URL=http://host:port/tc-acct/deepseek) is forced onto that
@@ -242,31 +279,17 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // Peek the top-level `model` field incrementally as chunks arrive so the
       // TUI can show it the instant it appears in the stream — usually the first
       // frame — rather than waiting for the whole body and the request to finish.
-      const bodyChunks = [];
       const modelFinder = new TopLevelFieldFinder('model');
-      const bodyLimit = accountManager.maxRequestBodyBytes ?? Infinity;
-      let bodyBytes = 0;
-      let bodyTooLarge = false;
-      for await (const chunk of req) {
-        bodyBytes += chunk.length;
-        // Pre-buffer admission bound: stop buffering the instant the request body
-        // exceeds the cap so a runaway upload cannot grow memory without limit.
-        if (bodyBytes > bodyLimit) { bodyTooLarge = true; break; }
-        bodyChunks.push(chunk);
+      // Pre-buffer admission bound: reject an oversize body before it can grow
+      // memory without limit, while still peeking the model incrementally.
+      const read = await readBodyBounded(req, accountManager.maxRequestBodyBytes, chunk => {
         if (!modelFinder.done) {
           const found = modelFinder.push(chunk);
           if (found) hooks.onRequestModel?.(reqId, { model: found });
         }
-      }
-      if (bodyTooLarge) {
-        req.destroy();
-        if (!res.headersSent && !res.destroyed) {
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: 'request_too_large', message: 'Request body exceeds the configured maximum size.' } }));
-        }
-        return;
-      }
-      const body = Buffer.concat(bodyChunks);
+      });
+      if (read.tooLarge) { tooLargeResponse(req, res); return; }
+      const body = read.body;
 
       const model = modelFinder.done ? modelFinder.value : parseRequestModel(body);
       // An advisor request (Claude Code's advisor tool) carries a SECOND model
@@ -298,10 +321,10 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
  * Control (/v1/code/*), whose event stream must keep the paired credential and
  * cannot be buffered.
  */
-async function relayStream(req, res, upstream, sx) {
-  const bodyChunks = [];
-  for await (const chunk of req) bodyChunks.push(chunk);
-  const body = Buffer.concat(bodyChunks);
+async function relayStream(req, res, upstream, sx, maxBodyBytes = Infinity) {
+  const read = await readBodyBounded(req, maxBodyBytes);
+  if (read.tooLarge) { tooLargeResponse(req, res); return; }
+  const body = read.body;
 
   const headers = {};
   for (const [key, value] of Object.entries(req.headers)) {
@@ -337,10 +360,10 @@ async function relayStream(req, res, upstream, sx) {
 /**
  * Relay a request to upstream with no header rewriting — pure passthrough.
  */
-async function relayRaw(req, res, upstream, sx) {
-  const bodyChunks = [];
-  for await (const chunk of req) bodyChunks.push(chunk);
-  const body = Buffer.concat(bodyChunks);
+async function relayRaw(req, res, upstream, sx, maxBodyBytes = Infinity) {
+  const read = await readBodyBounded(req, maxBodyBytes);
+  if (read.tooLarge) { tooLargeResponse(req, res); return; }
+  const body = read.body;
 
   try {
     const upstreamRes = await upstreamFetch(`${upstream}${req.url}`, {
@@ -562,7 +585,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // eligible alternative rather than queueing behind the cap — affinity is kept
   // for the common under-cap case and yielded only on spill. No hard cap → this
   // is inert (overCapacity is always false) and official pacing is unchanged.
-  if (accountManager.overCapacity(account.index) && ctx.pinnedIndex == null
+  if (accountManager.overCapacityAccount(account) && ctx.pinnedIndex == null
       && retryCount < maxRetries) {
     const spillTried = new Set(ctx.tried);
     spillTried.add(account.index);
@@ -580,7 +603,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // only until the response headers arrive — long enough to stagger the burst,
     // then released so streaming bodies don't tie up concurrency. Fail-open: a
     // client that disconnects while waiting just drops out.
-    if (!await accountManager.admit(account.index, () => res.destroyed)) {
+    if (!await accountManager.admitAccount(account, () => res.destroyed)) {
       // admit returned false: either the client went away, or (only with a hard
       // cap) the bounded overflow queue is full and this request spilled. A gone
       // client is dropped; a live client fails over to an eligible alternative,

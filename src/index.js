@@ -148,6 +148,7 @@ async function serverCommand() {
     poolBackoffBaseMs: config.poolBackoffBaseMs,
     poolBackoffMaxMs: config.poolBackoffMaxMs,
     maxRequestBodyBytes: config.maxRequestBodyBytes,
+    maxRelayBodyBytes: config.maxRelayBodyBytes,
   });
 
   // Restore quota observed in a previous run so a restart doesn't lose rotation
@@ -171,14 +172,20 @@ async function serverCommand() {
 
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
   // accounts added externally, e.g. by `teamclaude import` while server is running)
-  accountManager.onTokenRefresh((idx, newTokens) => {
-    const account = accountManager.accounts[idx];
+  accountManager.onTokenRefresh((idx, newTokens, refreshedAccount) => {
+    // Prefer the account OBJECT the refresh actually mutated; the numeric index
+    // is unstable across a concurrent removal (it can point at a different
+    // account by the time this callback runs), which would persist THIS account's
+    // rotated tokens onto another account. Resolve every config/disk entry by
+    // identity, never by index.
+    const account = refreshedAccount || accountManager.accounts[idx];
     if (!account) return;
     // Keep config.accounts in sync so TUI saveConfig doesn't clobber fresh tokens
-    if (config.accounts[idx]) {
-      config.accounts[idx].accessToken = newTokens.accessToken;
-      config.accounts[idx].refreshToken = newTokens.refreshToken;
-      config.accounts[idx].expiresAt = newTokens.expiresAt;
+    const localCfg = config.accounts.find(a => sameIdentity(a, account));
+    if (localCfg) {
+      localCfg.accessToken = newTokens.accessToken;
+      localCfg.refreshToken = newTokens.refreshToken;
+      localCfg.expiresAt = newTokens.expiresAt;
     }
     atomicConfigUpdate(diskConfig => {
       // Pick up any new accounts from disk so index matching stays correct

@@ -71,12 +71,19 @@ export class Prober {
   async probeAccount(account) {
     const startedAt = Date.now();
     this._recordAccount(account, { status: 'running', startedAt });
+    // Resolve the account's index by OBJECT IDENTITY at every mutation site
+    // (never the captured account.index field): a concurrent removal can detach
+    // this account and reassign its old index to a DIFFERENT account, and an
+    // index-keyed refresh/quarantine/usage write would then corrupt that other
+    // account. A detached account resolves to -1 and every index-based call
+    // becomes a safe no-op; we surface it as 'detached' rather than a false 'ok'.
+    const liveIndex = () => this.am.indexOf(account);
     try {
-      await this.am.ensureTokenFresh(account.index);
+      await this.am.ensureTokenFresh(liveIndex());
       let usage = await this._withTimeout(this.probeFn(account.credential));
       if (usage?.status === 401) {
         // Token rejected: force refresh and retry once.
-        const refresh = await this.am.ensureTokenFresh(account.index, true);
+        const refresh = await this.am.ensureTokenFresh(liveIndex(), true);
         if (!refresh?.ok && refresh?.classification === 'authentication') {
           const finishedAt = Date.now();
           this._recordAccount(account, {
@@ -95,7 +102,7 @@ export class Prober {
         const finishedAt = Date.now();
         const classification = usage?.status === 401 ? 'authentication' : 'transient';
         if (classification === 'authentication') {
-          this.am.markAuthenticationFailed(account.index);
+          this.am.markAuthenticationFailed(liveIndex());
         }
         this._recordAccount(account, {
           status: usage?.error ? 'error' : 'timeout',
@@ -107,7 +114,10 @@ export class Prober {
         return { ok: false, classification };
       }
 
-      this.am.applyUsageData(account.index, usage);
+      if (liveIndex() < 0) {
+        return { ok: false, classification: 'detached' };
+      }
+      this.am.applyUsageData(liveIndex(), usage);
       const finishedAt = Date.now();
       this._recordAccount(account, {
         status: 'ok',
@@ -144,16 +154,22 @@ export class Prober {
     const accounts = this.am.accounts.filter(account => account.type === 'oauth' && account.credential);
     const results = [];
     for (const account of accounts) {
+      // Resolve the live index by identity at each mutation (a concurrent removal
+      // could detach this account mid-loop; a stale index would corrupt another).
+      let idx = this.am.indexOf(account);
+      if (idx < 0) { results.push({ index: -1, status: 'detached' }); continue; }
       // Explicit renewal before measuring; coalesces with any in-flight refresh.
-      const refresh = await this.am.ensureTokenFresh(account.index, true);
+      const refresh = await this.am.ensureTokenFresh(idx, true);
+      idx = this.am.indexOf(account);
+      if (idx < 0) { results.push({ index: -1, status: 'detached' }); continue; }
       if (refresh && refresh.ok === false && refresh.classification === 'authentication') {
-        this.am.markAuthenticationFailed(account.index);
-        results.push({ index: account.index, status: 'authentication' });
+        this.am.markAuthenticationFailed(idx);
+        results.push({ index: idx, status: 'authentication' });
         continue;
       }
       const probe = await this.probeAccount(account);
       results.push({
-        index: account.index,
+        index: this.am.indexOf(account),
         status: probe?.ok ? 'measured' : (probe?.classification || 'error'),
       });
     }
@@ -175,9 +191,14 @@ export class Prober {
     const q = account.quota || {};
     const missing = q.unified7dReset == null || q.unified7dFableReset == null;
     if (!missing) return null;
-    const last = this._healAt?.get(account.name) || 0;
+    // Key the cooldown by the account OBJECT, not its name: org-aware identity
+    // allows two distinct accounts to share a configured name, and a name key
+    // would let one suppress the other's heal. A WeakMap also drops the entry
+    // automatically once the account object is detached and garbage-collected.
+    this._healAt ||= new WeakMap();
+    const last = this._healAt.get(account) || 0;
     if (now - last < cooldownMs) return null;
-    (this._healAt ||= new Map()).set(account.name, now);
+    this._healAt.set(account, now);
     return this.probeAccount(account);
   }
 
@@ -211,13 +232,14 @@ export class Prober {
   }
 
   _withTimeout(promise) {
-    return Promise.race([
-      promise,
-      new Promise(resolve => {
-        const t = setTimeout(() => resolve(null), this.timeoutMs);
-        t.unref?.();
-      }),
-    ]);
+    let timer = null;
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve(null), this.timeoutMs);
+      timer.unref?.();
+    });
+    // Clear the timer once the race settles so a fast probe does not retain an
+    // avoidable pending timer for the whole timeout window (Sol review NIT).
+    return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
   }
 }
 
