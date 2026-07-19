@@ -72,6 +72,11 @@ function makeAccount(acct, index) {
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
     rampStartedAt: null,
+    // Bounded overflow queue (see admit): how many requests are currently
+    // waiting for a concurrency slot on this account. Used only when a hard
+    // per-account concurrency cap is configured, so an unbounded backlog cannot
+    // pile up on one account — past the queue bound admit spills to failover.
+    admitWaiters: 0,
     // Rate-limit pause (see pauseAccount): a short window during which new
     // requests wait in admit() rather than flooding — set from a 429's
     // retry-after. Distinct from `throttled`/rateLimitedUntil: it does NOT
@@ -89,7 +94,7 @@ function modelMatches(declared, model) {
 }
 
 export class AccountManager {
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp, maxConcurrent, admitQueueMax } = {}) {
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
     // OAuth token refresh.
     this._refreshFn = refreshFn;
@@ -117,6 +122,24 @@ export class AccountManager {
       pollMs: 50,         // how often a waiting request re-checks the cap
       ...ramp,
     };
+    // Optional HARD per-account concurrency cap (distinct from the ramp, which
+    // only paces a just-switched account and lifts to Infinity after windowMs).
+    // The ramp prevents a startup stampede; this cap bounds steady-state fan-out
+    // onto a single account so no one account is buried under unbounded
+    // concurrency. 0/absent = OFF → behaviour is byte-identical to official.
+    // env TEAMCLAUDE_MAX_CONCURRENT_PER_ACCOUNT overrides when config is unset.
+    const maxConcEnv = Number(process.env.TEAMCLAUDE_MAX_CONCURRENT_PER_ACCOUNT);
+    const maxConc = maxConcurrent ?? (Number.isFinite(maxConcEnv) ? maxConcEnv : 0);
+    this.maxConcurrent = Number.isFinite(maxConc) && maxConc > 0 ? maxConc : Infinity;
+    // Bounded overflow queue: at the hard cap, at most this many requests wait in
+    // admit() for one account; the next request spills (admit resolves false and
+    // the server fails it over to an eligible account, or surfaces a bounded
+    // capacity error when none exists). Only consulted when maxConcurrent is set.
+    // Infinity/absent = unbounded wait (never spills). env override:
+    // TEAMCLAUDE_ADMIT_QUEUE_MAX.
+    const queueEnv = Number(process.env.TEAMCLAUDE_ADMIT_QUEUE_MAX);
+    const queueMax = admitQueueMax ?? (Number.isFinite(queueEnv) ? queueEnv : Infinity);
+    this.admitQueueMax = Number.isFinite(queueMax) && queueMax >= 0 ? queueMax : Infinity;
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
     // request is ever sent). Instead, allow one real upstream probe at most this
@@ -149,37 +172,72 @@ export class AccountManager {
     return this.ramp.startConc + Math.floor(elapsed / this.ramp.stepMs) * this.ramp.stepConc;
   }
 
+  /** Whether `account` is at or above the configured HARD concurrency cap right
+   * now. Synchronous — the server consults it BEFORE admit to spill this request
+   * to an eligible alternative (cap-spill affinity yield) instead of queueing.
+   * Always false when no hard cap is configured, so official behaviour holds. */
+  overCapacity(index) {
+    const account = this.accounts[index];
+    if (!account) return false;
+    return this.maxConcurrent !== Infinity && account.inFlight >= this.maxConcurrent;
+  }
+
   /**
    * Reserve a concurrency slot on `account` before sending upstream. Waits while
    * the account is in a rate-limit pause (a 429's retry-after window) and while
-   * it is over its current ramp cap. Fail-open: returns true once a slot is taken
-   * (always eventually — the pause ends and the ramp cap grows), or false if
-   * `isAborted()` reports the client went away while waiting. Pair every `true`
-   * with a `release(index)`.
+   * it is over its current concurrency cap (ramp cap ∧ hard cap). Fail-open:
+   * returns true once a slot is taken (always eventually — the pause ends and the
+   * ramp cap grows), or false when `isAborted()` reports the client went away, OR
+   * when a hard cap is configured and the bounded overflow queue is already full
+   * (cap spill). The server disambiguates the two false cases via res.destroyed:
+   * a live client on a spill fails over; a gone client is dropped. Pair every
+   * `true` with exactly one `release`/`releaseAccount`.
    */
   async admit(index, isAborted) {
     const account = this.accounts[index];
     if (!account) return true;
-    while (true) {
-      if (isAborted?.()) return false;
-      const now = Date.now();
-      // Rate-limit pause: hold new requests off this account until the window
-      // passes instead of flooding it (which would deepen the 429). Not a
-      // rotation trigger — the account stays selectable the whole time.
-      if (account.pausedUntil && now < account.pausedUntil) {
-        await new Promise(r => setTimeout(r, Math.min(account.pausedUntil - now, this.ramp.pollMs * 4)));
-        continue;
+    let queued = false;
+    try {
+      while (true) {
+        if (isAborted?.()) return false;
+        const now = Date.now();
+        // Rate-limit pause: hold new requests off this account until the window
+        // passes instead of flooding it (which would deepen the 429). Not a
+        // rotation trigger — the account stays selectable the whole time.
+        if (account.pausedUntil && now < account.pausedUntil) {
+          await new Promise(r => setTimeout(r, Math.min(account.pausedUntil - now, this.ramp.pollMs * 4)));
+          continue;
+        }
+        const rampCap = this.ramp.enabled ? this._rampCap(account, now) : Infinity;
+        const cap = Math.min(rampCap, this.maxConcurrent);
+        if (account.inFlight < cap) { account.inFlight++; return true; }
+        // Over the cap. When a HARD cap is in force and the bounded overflow
+        // queue for this account is already full, spill rather than queue
+        // unboundedly. A ramp-only wait (no hard cap) never spills — the ramp
+        // always lifts — so official pacing behaviour is unchanged.
+        if (this.maxConcurrent !== Infinity && !queued
+            && account.admitWaiters >= this.admitQueueMax) {
+          return false;
+        }
+        if (!queued) { account.admitWaiters++; queued = true; }
+        await new Promise(r => setTimeout(r, this.ramp.pollMs));
       }
-      const cap = this.ramp.enabled ? this._rampCap(account, now) : Infinity;
-      if (account.inFlight < cap) { account.inFlight++; return true; }
-      await new Promise(r => setTimeout(r, this.ramp.pollMs));
+    } finally {
+      if (queued) account.admitWaiters--;
     }
+  }
+
+  /** Release a slot taken by admit(), by account object. Preferred over
+   * release(index): a reload that removed/re-indexed accounts between admit and
+   * release would make an index stale and decrement the WRONG account's slot.
+   * Releasing by identity makes that slot leak impossible by construction. */
+  releaseAccount(account) {
+    if (account && account.inFlight > 0) account.inFlight--;
   }
 
   /** Release a slot taken by admit(). Safe to call once per successful admit. */
   release(index) {
-    const account = this.accounts[index];
-    if (account && account.inFlight > 0) account.inFlight--;
+    this.releaseAccount(this.accounts[index]);
   }
 
   /**

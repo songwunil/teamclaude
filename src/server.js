@@ -491,13 +491,60 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (body.length > 0) l.body('REQUEST BODY', body, req.headers['content-type']);
   };
 
+  // Cap-spill affinity yield: if a HARD per-account concurrency cap is configured
+  // and this account is already at it, prefer failing this request over to an
+  // eligible alternative rather than queueing behind the cap — affinity is kept
+  // for the common under-cap case and yielded only on spill. No hard cap → this
+  // is inert (overCapacity is always false) and official pacing is unchanged.
+  if (accountManager.overCapacity(account.index) && ctx.pinnedIndex == null
+      && retryCount < maxRetries) {
+    const spillTried = new Set(ctx.tried);
+    spillTried.add(account.index);
+    const alt = accountManager.getAvailabilitySummary(spillTried, ctx.model, ctx.advisorModel);
+    if (alt.counts.available > 0) {
+      ctx.tried.add(account.index);
+      if (res.destroyed) return;
+      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+    }
+  }
+
   try {
     // Storm control: pace requests onto a freshly-switched account so a failover
     // burst doesn't slam it all at once and cascade (issue #84). The slot is held
     // only until the response headers arrive — long enough to stagger the burst,
     // then released so streaming bodies don't tie up concurrency. Fail-open: a
     // client that disconnects while waiting just drops out.
-    if (!await accountManager.admit(account.index, () => res.destroyed)) return;
+    if (!await accountManager.admit(account.index, () => res.destroyed)) {
+      // admit returned false: either the client went away, or (only with a hard
+      // cap) the bounded overflow queue is full and this request spilled. A gone
+      // client is dropped; a live client fails over to an eligible alternative,
+      // or receives a bounded capacity error when the whole eligible pool is at
+      // its cap. Never queue unboundedly on one account.
+      if (res.destroyed) return;
+      const spillTried = new Set(ctx.tried);
+      spillTried.add(account.index);
+      const alt = accountManager.getAvailabilitySummary(spillTried, ctx.model, ctx.advisorModel);
+      if (ctx.pinnedIndex == null && retryCount < maxRetries && alt.counts.available > 0) {
+        ctx.tried.add(account.index);
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+      if (!res.headersSent && !res.destroyed) {
+        ctx.status = 503;
+        res.writeHead(503, { 'Content-Type': 'application/json', 'retry-after': '1' });
+        res.end(JSON.stringify({
+          type: 'error',
+          error: {
+            type: 'service_unavailable_error',
+            code: 'account_capacity',
+            message: 'All eligible accounts are at their concurrency cap. Retry shortly.',
+          },
+        }));
+      }
+      return;
+    }
+    // Release by identity, not index: a reload that re-indexed accounts between
+    // admit and release must not decrement the wrong account's slot.
+    const admitted = account;
     let upstreamRes;
     try {
       upstreamRes = await upstreamFetch(upstreamUrl, {
@@ -507,7 +554,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         redirect: 'manual',
       }, sx, route);
     } finally {
-      accountManager.release(account.index);
+      accountManager.releaseAccount(admitted);
     }
 
     // Extract rate limit headers
