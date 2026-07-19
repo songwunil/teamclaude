@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
@@ -283,7 +283,7 @@ test('int-07b: an all-pool 529 backoff is cancelled the instant the client disco
   const pport = await listen(proxy);
   try {
     const started = Date.now();
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve) => {
       const body = JSON.stringify({ model: 'claude-opus-4-8', max_tokens: 1, messages: [{ role: 'user', content: 'x' }] });
       const req = http.request({ host: '127.0.0.1', port: pport, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => { res.resume(); res.on('end', resolve); res.on('close', resolve); });
       req.once('error', () => resolve()); // client-side abort surfaces as an error; that's the point
