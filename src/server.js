@@ -16,6 +16,26 @@ export const HOP_BY_HOP_HEADERS = new Set([
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
 const INLINE_RETRY_AFTER_MAX_SECONDS = 15;
+// Transient upstream statuses that warrant a bounded account failover + pool
+// backoff rather than a straight pass-through: 529 "overloaded" plus the gateway
+// family. Deterministic upstream errors (500/501/505) are surfaced verbatim so a
+// request-specific fault is not amplified across the whole pool.
+const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504, 529]);
+// Sleep for `ms`, resolving early with true if `isAborted()` reports the client
+// went away (immediate client-disconnect cancellation for the pool backoff wait).
+// Resolves false when the full delay elapses without an abort.
+function delayOrAbort(ms, isAborted) {
+  return new Promise(resolve => {
+    if (ms <= 0) { resolve(false); return; }
+    const start = Date.now();
+    const tick = () => {
+      if (isAborted?.()) { clearInterval(timer); resolve(true); return; }
+      if (Date.now() - start >= ms) { clearInterval(timer); resolve(false); }
+    };
+    const timer = setInterval(tick, Math.min(50, ms));
+    timer.unref?.();
+  });
+}
 // How long the proxy will absorb a rate-limit 429's retry-after inline when no
 // alternate account is currently requestable. With an alternate, only the
 // affected request fails over; the paused account remains the admission target
@@ -202,12 +222,27 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // frame — rather than waiting for the whole body and the request to finish.
       const bodyChunks = [];
       const modelFinder = new TopLevelFieldFinder('model');
+      const bodyLimit = accountManager.maxRequestBodyBytes ?? Infinity;
+      let bodyBytes = 0;
+      let bodyTooLarge = false;
       for await (const chunk of req) {
+        bodyBytes += chunk.length;
+        // Pre-buffer admission bound: stop buffering the instant the request body
+        // exceeds the cap so a runaway upload cannot grow memory without limit.
+        if (bodyBytes > bodyLimit) { bodyTooLarge = true; break; }
         bodyChunks.push(chunk);
         if (!modelFinder.done) {
           const found = modelFinder.push(chunk);
           if (found) hooks.onRequestModel?.(reqId, { model: found });
         }
+      }
+      if (bodyTooLarge) {
+        req.destroy();
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: 'request_too_large', message: 'Request body exceeds the configured maximum size.' } }));
+        }
+        return;
       }
       const body = Buffer.concat(bodyChunks);
 
@@ -703,6 +738,44 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: `Rate limited; retry in ${retryAfter}s.` } }));
       }
       return;
+    }
+
+    // Bounded transient-upstream (502/503/504/529) failover + whole-pool backoff.
+    // A 529 "overloaded" or a gateway 5xx is not account-specific credential
+    // evidence — it is a transient upstream condition, so fail this request over
+    // to another eligible account (like a transport error), and when EVERY
+    // eligible account has hit it this request, apply a bounded, disconnect-
+    // cancellable pool backoff before re-walking. serverErrorRetries caps the
+    // total attempts and 0 disables the whole path (surface the status verbatim).
+    if (TRANSIENT_UPSTREAM_STATUSES.has(upstreamRes.status)) {
+      await upstreamRes.body?.cancel();
+      const budget = accountManager.serverErrorRetries;
+      const attempts = ctx.serverErrorAttempts || 0;
+      if (budget > 0 && attempts < budget && !res.destroyed) {
+        ctx.serverErrorAttempts = attempts + 1;
+        ctx.tried5xx ||= new Set();
+        ctx.tried.add(account.index);
+        ctx.tried5xx.add(account.index);
+        const alt = accountManager.getAvailabilitySummary(ctx.tried, ctx.model, ctx.advisorModel);
+        if (alt.counts.available === 0) {
+          // Whole eligible pool returned a transient upstream error this request:
+          // back off (bounded, cancelled immediately if the client disconnects),
+          // then re-open only the 5xx-excluded accounts for one more walk. The
+          // auth/transport exclusions in ctx.tried stay excluded.
+          const round = ctx.poolBackoffRounds = (ctx.poolBackoffRounds || 0) + 1;
+          const wait = Math.min(accountManager.poolBackoff.baseMs * 2 ** (round - 1), accountManager.poolBackoff.maxMs);
+          console.log(`[TeamClaude] Whole pool returned ${upstreamRes.status} — backing off ${wait}ms (round ${round}) before re-walk`);
+          const cancelled = await delayOrAbort(wait, () => res.destroyed);
+          if (cancelled || res.destroyed) return;
+          for (const i of ctx.tried5xx) ctx.tried.delete(i);
+          ctx.tried5xx.clear();
+        } else {
+          console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over to an eligible account`);
+        }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+      // budget 0 / attempts exhausted / client gone → surface the upstream status
+      // to the client below (no infinite retry; retries=0 disables backoff).
     }
 
     // Log the request head (once) followed by the response headers, streaming

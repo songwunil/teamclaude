@@ -140,6 +140,10 @@ async function serverCommand() {
     ramp: config.stormRamp,
     maxConcurrent: config.maxConcurrentPerAccount,
     admitQueueMax: config.admitQueueMax,
+    serverErrorRetries: config.serverErrorRetries,
+    poolBackoffBaseMs: config.poolBackoffBaseMs,
+    poolBackoffMaxMs: config.poolBackoffMaxMs,
+    maxRequestBodyBytes: config.maxRequestBodyBytes,
   });
 
   // Restore quota observed in a previous run so a restart doesn't lose rotation

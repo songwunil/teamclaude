@@ -94,7 +94,7 @@ function modelMatches(declared, model) {
 }
 
 export class AccountManager {
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp, maxConcurrent, admitQueueMax } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, throttleProbeFloorMs, routes, ramp, maxConcurrent, admitQueueMax, serverErrorRetries, poolBackoffBaseMs, poolBackoffMaxMs, maxRequestBodyBytes } = {}) {
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
     // OAuth token refresh.
     this._refreshFn = refreshFn;
@@ -140,6 +140,32 @@ export class AccountManager {
     const queueEnv = Number(process.env.TEAMCLAUDE_ADMIT_QUEUE_MAX);
     const queueMax = admitQueueMax ?? (Number.isFinite(queueEnv) ? queueEnv : Infinity);
     this.admitQueueMax = Number.isFinite(queueMax) && queueMax >= 0 ? queueMax : Infinity;
+    // Bounded 529/5xx failover + whole-pool backoff knobs, read by the server's
+    // forwardRequest (the shared per-instance carrier already threaded there).
+    // serverErrorRetries bounds how many transient-upstream (502/503/504/529)
+    // failover+backoff attempts one request may make; 0 truly disables 5xx
+    // failover and backoff (the upstream status is surfaced immediately). Default
+    // = one full pool walk. env TEAMCLAUDE_SERVER_ERROR_RETRIES.
+    const serrEnv = Number(process.env.TEAMCLAUDE_SERVER_ERROR_RETRIES);
+    const serr = serverErrorRetries ?? (Number.isFinite(serrEnv) ? serrEnv : this.accounts.length);
+    this.serverErrorRetries = Number.isFinite(serr) && serr >= 0 ? serr : this.accounts.length;
+    // Whole-pool backoff bounds (ms): applied only when EVERY eligible account has
+    // returned a transient upstream error this request, before re-walking the
+    // pool. Exponential from baseMs, clamped to maxMs — never unbounded.
+    const baseEnv = Number(process.env.TEAMCLAUDE_POOL_BACKOFF_BASE_MS);
+    const maxEnv = Number(process.env.TEAMCLAUDE_POOL_BACKOFF_MAX_MS);
+    this.poolBackoff = {
+      baseMs: poolBackoffBaseMs ?? (Number.isFinite(baseEnv) && baseEnv >= 0 ? baseEnv : 250),
+      maxMs: poolBackoffMaxMs ?? (Number.isFinite(maxEnv) && maxEnv >= 0 ? maxEnv : 2_000),
+    };
+    // Pre-buffer admission bound: the request body is buffered whole (to resend on
+    // failover), so an unbounded upload would otherwise grow memory without limit.
+    // Cap it generously — Claude's ~1M-token max context is a few MB, so 32 MiB
+    // never rejects legitimate traffic — and reject a larger body with 413. 0 =
+    // OFF (unbounded, official behaviour). env TEAMCLAUDE_MAX_REQUEST_BODY_BYTES.
+    const bodyEnv = Number(process.env.TEAMCLAUDE_MAX_REQUEST_BODY_BYTES);
+    const bodyMax = maxRequestBodyBytes ?? (Number.isFinite(bodyEnv) ? bodyEnv : 32 * 1024 * 1024);
+    this.maxRequestBodyBytes = Number.isFinite(bodyMax) && bodyMax > 0 ? bodyMax : Infinity;
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
     // request is ever sent). Instead, allow one real upstream probe at most this
